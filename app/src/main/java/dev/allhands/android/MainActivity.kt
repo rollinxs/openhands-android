@@ -82,7 +82,8 @@ private fun OpenHandsApp(viewModel: AppViewModel = viewModel()) {
     val state by viewModel.state.collectAsState()
     var showingSettings by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
-    val inChat = state.selectedConversation != null || state.isNewChat
+    val selectedConversation = state.selectedConversation
+    val inChat = selectedConversation != null || state.isNewChat
 
     BackHandler(enabled = inChat || showingSettings) {
         if (inChat) viewModel.backToList() else showingSettings = false
@@ -97,7 +98,7 @@ private fun OpenHandsApp(viewModel: AppViewModel = viewModel()) {
                         Text(
                             when {
                                 showingSettings -> "Connection"
-                                state.selectedConversation != null -> state.selectedConversation.title
+                                selectedConversation != null -> selectedConversation.title
                                 state.isNewChat -> "New chat"
                                 else -> "All Hands"
                             },
