@@ -1,6 +1,7 @@
 package dev.allhands.android
 
 import android.app.Application
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -22,12 +23,13 @@ data class AppUiState(
     val conversations: List<Conversation> = emptyList(),
     val selectedConversation: Conversation? = null,
     val messages: List<ChatMessage> = emptyList(),
+    val attachments: List<PendingAttachment> = emptyList(),
     val isNewChat: Boolean = false,
     val error: String? = null,
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
-    private val api = AllHandsApi()
+    private val api = AllHandsApi(application.contentResolver)
     private val vault = TokenVault(application)
     private val _state = MutableStateFlow(AppUiState())
     val state: StateFlow<AppUiState> = _state.asStateFlow()
@@ -56,6 +58,49 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun setServerUrl(value: String) = _state.update { it.copy(serverUrl = value) }
     fun setTokenInput(value: String) = _state.update { it.copy(tokenInput = value) }
     fun clearError() = _state.update { it.copy(error = null) }
+
+    fun addAttachments(uris: List<android.net.Uri>) {
+        val resolver = getApplication<Application>().contentResolver
+        val selectionErrors = mutableListOf<String>()
+        val additions = uris.mapNotNull { uri ->
+            runCatching {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                    ?.use { cursor ->
+                        if (!cursor.moveToFirst()) throw IllegalArgumentException("Could not read selected file.")
+                        val name = cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+                            .orEmpty()
+                        val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else -1L
+                        require(name.isNotBlank()) { "Selected file has no name." }
+                        require(size in 0..AllHandsApi.MAX_ATTACHMENT_SIZE) {
+                            "$name is larger than 20 MB or its size could not be determined."
+                        }
+                        PendingAttachment(uri, name, size)
+                    } ?: throw IllegalArgumentException("Could not read selected file.")
+            }.getOrElse { error ->
+                selectionErrors += error.message ?: "Could not read selected file."
+                null
+            }
+        }
+        _state.update { current ->
+            val combined = (current.attachments + additions)
+                .distinctBy { it.uri }
+            if (combined.size > AllHandsApi.MAX_ATTACHMENTS) {
+                current.copy(error = "Choose no more than ${AllHandsApi.MAX_ATTACHMENTS} files.")
+            } else {
+                current.copy(
+                    attachments = combined,
+                    error = selectionErrors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+                )
+            }
+        }
+    }
+
+    fun removeAttachment(uri: android.net.Uri) {
+        _state.update { current ->
+            current.copy(attachments = current.attachments.filterNot { it.uri == uri })
+        }
+    }
 
     fun connect() {
         viewModelScope.launch {
@@ -99,6 +144,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedConversation = null,
                 messages = emptyList(),
+                attachments = emptyList(),
                 isNewChat = true,
                 error = null,
             )
@@ -111,6 +157,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedConversation = null,
                 messages = emptyList(),
+                attachments = emptyList(),
                 isNewChat = false,
                 creatingConversation = false,
                 sending = false,
@@ -125,6 +172,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedConversation = conversation,
                 messages = emptyList(),
+                attachments = emptyList(),
                 isNewChat = false,
                 error = null,
             )
@@ -154,8 +202,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendMessage(text: String) {
+        sendMessage(text, emptyList())
+    }
+
+    fun sendMessage(text: String, attachments: List<PendingAttachment>) {
         val message = text.trim()
-        if (message.isBlank()) return
+        if (message.isBlank() && attachments.isEmpty()) return
+        if (_state.value.isNewChat && attachments.isNotEmpty()) {
+            setError("Create the conversation first, then attach files.")
+            return
+        }
         viewModelScope.launch {
             val current = _state.value
             val token = currentToken() ?: return@launch
@@ -166,10 +222,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     api.createConversation(current.serverUrl, token, message)
                 } else {
                     val latest = resolveRuntime(conversation, token)
-                    api.sendMessage(latest, message)
+                    val uploadedFiles = if (attachments.isNotEmpty()) {
+                        api.uploadAttachments(latest, attachments)
+                    } else {
+                        emptyList()
+                    }
+                    val attachmentPrompt = uploadedFiles.takeIf { it.isNotEmpty() }
+                        ?.joinToString("\n", prefix = "\n\nAttached files:\n")
+                        .orEmpty()
+                    val prompt = (message.ifBlank { "Please review the attached files." }) + attachmentPrompt
+                    api.sendMessage(latest, prompt)
                     latest
                 }
             }.onSuccess { conversation ->
+                _state.update { it.copy(attachments = emptyList()) }
                 if (current.selectedConversation == null) {
                     _state.update {
                         it.copy(

@@ -1,11 +1,16 @@
 package dev.allhands.android
 
+import android.content.ContentResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.source
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -29,9 +34,15 @@ data class ChatMessage(
     val timestamp: String,
 )
 
-class AllHandsApi {
+data class PendingAttachment(
+    val uri: Uri,
+    val name: String,
+    val size: Long,
+)
+
+class AllHandsApi(private val contentResolver: ContentResolver) {
     private val http = OkHttpClient.Builder()
-        .callTimeout(35, TimeUnit.SECONDS)
+        .callTimeout(120, TimeUnit.SECONDS)
         .build()
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
@@ -166,18 +177,97 @@ class AllHandsApi {
         request(endpoint, token = null, sessionApiKey = sessionKey, method = "POST", body = requestBody)
     }
 
+    suspend fun uploadAttachments(
+        conversation: Conversation,
+        attachments: List<PendingAttachment>,
+    ): List<String> {
+        require(attachments.size <= MAX_ATTACHMENTS) { "Choose no more than $MAX_ATTACHMENTS files." }
+        attachments.forEach {
+            require(it.size in 0..MAX_ATTACHMENT_SIZE) {
+                "${it.name} is larger than 20 MB or its size could not be determined."
+            }
+        }
+
+        val runtimeUrl = conversation.conversationUrl
+            ?: throw IOException("This conversation has no active runtime URL yet.")
+        val sessionKey = conversation.sessionApiKey
+            ?: throw IOException("This conversation has no runtime session key yet.")
+        val runtimeBase = validatedRuntimeBase(runtimeUrl)
+        val runtimeHeaders = mapOf("X-Session-API-Key" to sessionKey)
+        val encodedId = URLEncoder.encode(conversation.id, Charsets.UTF_8.name())
+        val runtimeConversation = request(
+            "$runtimeBase/api/conversations/$encodedId",
+            token = null,
+            headers = runtimeHeaders,
+        ).asObject("Runtime conversation")
+        val workingDir = runtimeConversation.optJSONObject("workspace")
+            ?.optString("working_dir")
+            ?.takeIf { it.isNotBlank() && it != "null" }
+            ?: throw IOException("Conversation workspace is unavailable.")
+        val home = request(
+            "$runtimeBase/api/file/home",
+            token = null,
+            headers = runtimeHeaders,
+        ).asObject("Runtime home directory").optString("home")
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?: throw IOException("Runtime home directory is unavailable.")
+        val absoluteDir = if (
+            workingDir.startsWith("/") ||
+            workingDir.startsWith("\\") ||
+            Regex("^[A-Za-z]:[/\\\\]").containsMatchIn(workingDir)
+        ) {
+            workingDir.trimEnd('/', '\\')
+        } else {
+            "${home.trimEnd('/', '\\')}/${workingDir.trim('/', '\\')}"
+        }
+
+        return attachments.map { attachment ->
+            val safeName = attachment.name.substringAfterLast('/').substringAfterLast('\\')
+            require(safeName.isNotBlank() && safeName != "." && safeName != "..") {
+                "Invalid file name."
+            }
+            val path = "$absoluteDir/$safeName"
+            val mimeType = contentResolver.getType(attachment.uri)
+                ?.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+            val body = object : RequestBody() {
+                override fun contentType() = mimeType
+                override fun contentLength() = attachment.size
+                override fun writeTo(sink: okio.BufferedSink) {
+                    val input = contentResolver.openInputStream(attachment.uri)
+                        ?: throw IOException("Could not read ${attachment.name}.")
+                    input.use { stream -> stream.source().use(sink::writeAll) }
+                }
+            }
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", safeName, body)
+                .build()
+            val uploadUrl = "$runtimeBase/api/file/upload?path=${
+                URLEncoder.encode(path, Charsets.UTF_8.name())
+            }"
+            val response = requestRaw(uploadUrl, sessionKey, multipart)
+            val result = runCatching { JSONObject(response) }.getOrNull()
+            if (result?.optBoolean("success", true) == false) {
+                throw IOException(result.optString("error").ifBlank { "Upload failed for $safeName." })
+            }
+            safeName
+        }
+    }
+
     private suspend fun request(
         requestUrl: String,
         token: String?,
         sessionApiKey: String? = null,
         method: String = "GET",
         body: JSONObject? = null,
+        headers: Map<String, String> = emptyMap(),
     ): Any = withContext(Dispatchers.IO) {
         val builder = Request.Builder()
             .url(requestUrl)
             .header("Accept", "application/json")
         if (token != null) builder.header("Authorization", "Bearer $token")
         if (sessionApiKey != null) builder.header("X-Session-API-Key", sessionApiKey)
+        headers.forEach { (name, value) -> builder.header(name, value) }
         if (body != null) builder.method(method, body.toString().toRequestBody(jsonType))
         else builder.method(method, null)
 
@@ -195,6 +285,42 @@ class AllHandsApi {
             if (responseText.isBlank()) JSONObject()
             else runCatching { JSONTokener(responseText).nextValue() }.getOrElse { JSONObject() }
         }
+    }
+
+    private suspend fun requestRaw(
+        requestUrl: String,
+        sessionApiKey: String,
+        body: RequestBody,
+    ): String = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(requestUrl)
+            .header("Accept", "application/json")
+            .header("X-Session-API-Key", sessionApiKey)
+            .post(body)
+            .build()
+        http.newCall(request).execute().use { response ->
+            val responseText = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val detail = runCatching { JSONObject(responseText).optString("detail") }
+                    .getOrNull()
+                    .orEmpty()
+                throw IOException(detail.ifBlank {
+                    "File upload failed (${response.code} ${response.message})."
+                }.take(240))
+            }
+            responseText
+        }
+    }
+
+    private fun validatedRuntimeBase(raw: String): String {
+        val uri = runCatching { URI(raw) }.getOrNull()
+        if (uri == null || !uri.scheme.equals("https", ignoreCase = true) ||
+            uri.host.isNullOrBlank() || uri.userInfo != null || uri.query != null ||
+            uri.fragment != null
+        ) {
+            throw IOException("The conversation runtime did not provide a secure URL.")
+        }
+        return raw.trimEnd('/')
     }
 
     private fun url(serverUrl: String, path: String): String =
@@ -251,6 +377,9 @@ class AllHandsApi {
         optString(name).takeIf { it.isNotBlank() && it != "null" }
 
     companion object {
+        const val MAX_ATTACHMENTS = 10
+        const val MAX_ATTACHMENT_SIZE = 20L * 1024 * 1024
+
         fun validateServerUrl(raw: String): String {
             val normalized = raw.trim().trimEnd('/')
             val uri = runCatching { URI(normalized) }

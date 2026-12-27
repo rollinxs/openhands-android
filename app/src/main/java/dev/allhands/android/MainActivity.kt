@@ -1,10 +1,18 @@
 package dev.allhands.android
 
 import android.os.Bundle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,6 +44,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -43,6 +55,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -81,7 +95,13 @@ class MainActivity : ComponentActivity() {
 private fun OpenHandsApp(viewModel: AppViewModel = viewModel()) {
     val state by viewModel.state.collectAsState()
     var showingSettings by remember { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
+    val attachmentPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.addAttachments(uris)
+    }
     val selectedConversation = state.selectedConversation
     val inChat = selectedConversation != null || state.isNewChat
 
@@ -130,12 +150,39 @@ private fun OpenHandsApp(viewModel: AppViewModel = viewModel()) {
                     }
                 },
                 actions = {
-                    if (!showingSettings && !inChat && state.connected) {
-                        TextButton(onClick = viewModel::refreshConversations) { Text("Refresh") }
-                        TextButton(onClick = viewModel::startNewChat) { Text("+ New") }
-                    }
                     if (!showingSettings) {
-                        TextButton(onClick = { showingSettings = true }) { Text("Settings") }
+                        Box {
+                            TextButton(onClick = { menuExpanded = true }) { Text("Menu") }
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false },
+                            ) {
+                                if (state.connected) {
+                                    DropdownMenuItem(
+                                        text = { Text("New conversation") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            viewModel.startNewChat()
+                                            draft = ""
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Refresh conversations") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            viewModel.refreshConversations()
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Connection settings") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        showingSettings = true
+                                    },
+                                )
+                            }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White),
@@ -147,10 +194,14 @@ private fun OpenHandsApp(viewModel: AppViewModel = viewModel()) {
                     value = draft,
                     onValueChange = { draft = it },
                     sending = state.sending || state.creatingConversation,
+                    attachments = state.attachments,
+                    canAttach = selectedConversation != null && !state.sending,
+                    onAttach = { attachmentPicker.launch(arrayOf("*/*")) },
+                    onRemoveAttachment = viewModel::removeAttachment,
                     onSend = {
                         val message = draft.trim()
-                        if (message.isNotEmpty()) {
-                            viewModel.sendMessage(message)
+                        if (message.isNotEmpty() || state.attachments.isNotEmpty()) {
+                            viewModel.sendMessage(message, state.attachments)
                             draft = ""
                         }
                     },
@@ -370,14 +421,23 @@ private fun ChatScreen(state: AppUiState, modifier: Modifier = Modifier) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(message: ChatMessage) {
+    var showActions by remember(message.id) { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start,
     ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(0.88f),
+            modifier = Modifier
+                .fillMaxWidth(0.88f)
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = { showActions = true },
+                )
+                .animateContentSize(),
             shape = RoundedCornerShape(
                 topStart = 18.dp,
                 topEnd = 18.dp,
@@ -395,6 +455,22 @@ private fun MessageBubble(message: ChatMessage) {
             )
         }
     }
+    if (showActions) {
+        AlertDialog(
+            onDismissRequest = { showActions = false },
+            title = { Text("Message actions") },
+            text = { Text(message.text, maxLines = 5, overflow = TextOverflow.Ellipsis) },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(message.text))
+                    showActions = false
+                }) { Text("Copy text") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showActions = false }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -402,34 +478,69 @@ private fun MessageComposer(
     value: String,
     onValueChange: (String) -> Unit,
     sending: Boolean,
+    attachments: List<PendingAttachment>,
+    canAttach: Boolean,
+    onAttach: () -> Unit,
+    onRemoveAttachment: (android.net.Uri) -> Unit,
     onSend: () -> Unit,
 ) {
     Surface(color = Color.White, shadowElevation = 6.dp) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("Message") },
-                shape = RoundedCornerShape(24.dp),
-                maxLines = 5,
-                enabled = !sending,
-            )
-            Spacer(Modifier.width(8.dp))
-            Button(
-                onClick = onSend,
-                enabled = value.isNotBlank() && !sending,
-                modifier = Modifier.padding(bottom = 4.dp),
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+            AnimatedVisibility(
+                visible = attachments.isNotEmpty(),
+                enter = fadeIn(),
+                exit = fadeOut(),
             ) {
-                if (sending) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
-                } else {
-                    Text("Send")
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 112.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(attachments, key = { it.uri.toString() }) { attachment ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("📎", modifier = Modifier.padding(horizontal = 6.dp))
+                            Text(
+                                "${attachment.name} · ${attachment.size / 1024} KB",
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            TextButton(
+                                onClick = { onRemoveAttachment(attachment.uri) },
+                                enabled = !sending,
+                            ) { Text("Remove") }
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                TextButton(onClick = onAttach, enabled = canAttach) { Text("＋") }
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("Message") },
+                    shape = RoundedCornerShape(24.dp),
+                    maxLines = 5,
+                    enabled = !sending,
+                )
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = onSend,
+                    enabled = (value.isNotBlank() || attachments.isNotEmpty()) && !sending,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                ) {
+                    if (sending) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                    } else {
+                        Text("Send")
+                    }
                 }
             }
         }
