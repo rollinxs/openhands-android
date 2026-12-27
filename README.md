@@ -31,3 +31,7 @@ Open the project in Android Studio, or run:
 ```
 
 Minimum Android version: Android 8.0 (API 26).
+
+## APK releases
+
+Push a `v*` tag (for example `v1.0.0`) to build the installable debug APK and publish it as a GitHub Release. Pushes to `main` and manual workflow runs also upload the APK as a workflow artifact. The APK uses Android's standard debug signing key and is intended for direct testing and installation, not Play Store distribution.
