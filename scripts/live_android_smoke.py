@@ -46,7 +46,13 @@ def adb(*args):
 
 def ui_hierarchy():
     adb("shell", "uiautomator", "dump", "/sdcard/window.xml")
-    return ET.fromstring(adb("exec-out", "cat", "/sdcard/window.xml"))
+    xml = adb("exec-out", "cat", "/sdcard/window.xml")
+    if not xml.lstrip().startswith("<?xml"):
+        return None
+    try:
+        return ET.fromstring(xml)
+    except ET.ParseError:
+        return None
 
 
 def find_node(root, text):
@@ -65,7 +71,7 @@ def wait_for_text(text, timeout=40):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         root = ui_hierarchy()
-        if find_node(root, text):
+        if root is not None and find_node(root, text):
             return root
         time.sleep(1)
     raise RuntimeError(f"The app did not show the expected screen ({text}).")
@@ -104,6 +110,7 @@ def main():
 
     subprocess.run(["adb", "install", "-r", APK_PATH], check=True, capture_output=True, timeout=90)
     adb("shell", "am", "start", "-n", "dev.allhands.android/.MainActivity")
+    time.sleep(3)
     root = wait_for_text("Bearer/API token")
     token_field = find_node(root, "Bearer/API token")
     tap_node(token_field)
