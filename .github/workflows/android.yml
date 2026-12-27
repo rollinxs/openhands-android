@@ -38,18 +38,36 @@ jobs:
         with:
           name: openhands-android-${{ github.run_id }}
           path: .
-      - uses: reactivecircus/android-emulator-runner@v2
+      - name: Run authenticated smoke test in Android emulator
+        shell: bash
         env:
           OPENHANDS_API_KEY: ${{ secrets.OPENHANDS_API_KEY }}
           OPENHANDS_SERVER_URL: https://app.all-hands.dev
-        with:
-          api-level: 35
-          arch: x86_64
-          target: google_apis
-          profile: pixel_2
-          emulator-options: -no-window -no-audio -no-boot-anim -camera-back none -gpu swiftshader_indirect
-          disable-animations: true
-          script: python3 scripts/live_android_smoke.py
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          AVDMANAGER="$(dirname "$SDKMANAGER")/avdmanager"
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          set -o pipefail
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "system-images;android-35;google_apis;x86_64" "emulator"
+          echo "no" | "$AVDMANAGER" create avd -n openhands-smoke -k "system-images;android-35;google_apis;x86_64" -d pixel_2 --force
+          "$ANDROID_HOME/emulator/emulator" -avd openhands-smoke -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          adb wait-for-device
+          for attempt in $(seq 1 60); do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              break
+            fi
+            if [ "$attempt" -eq 60 ]; then
+              echo "Android emulator did not finish booting."
+              exit 1
+            fi
+            sleep 5
+          done
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          python3 scripts/live_android_smoke.py
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

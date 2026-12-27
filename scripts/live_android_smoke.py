@@ -121,6 +121,7 @@ def main():
     if detail and title:
         tap_node(find_node(root, title))
         wait_for_text(title, timeout=30)
+        wait_for_text("Message", timeout=30)
         print(
             "Android app opened an existing conversation; runtime URL available: "
             f"{bool(detail.get('conversation_url'))}; runtime session key available: "
