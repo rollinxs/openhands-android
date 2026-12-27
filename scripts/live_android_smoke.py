@@ -69,12 +69,30 @@ def tap_node(node):
 
 def wait_for_text(text, timeout=40):
     deadline = time.monotonic() + timeout
+    last_root = None
     while time.monotonic() < deadline:
         root = ui_hierarchy()
-        if root is not None and find_node(root, text):
+        if root is not None:
+            last_root = root
+        if root is not None and find_node(root, text) is not None:
             return root
         time.sleep(1)
-    raise RuntimeError(f"The app did not show the expected screen ({text}).")
+    markers = (
+        "All Hands",
+        "Connect to All Hands",
+        "Server URL",
+        "Bearer/API token",
+        "Connect",
+        "Settings",
+        "No conversations yet",
+        "New chat",
+        "Message",
+    )
+    visible = [marker for marker in markers if last_root is not None and find_node(last_root, marker) is not None]
+    raise RuntimeError(
+        f"The app did not show the expected screen ({text}); visible known labels: "
+        f"{', '.join(visible) if visible else 'none'}."
+    )
 
 
 def main():
