@@ -129,7 +129,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 error = null,
             )
         }
-        startMessagePolling(conversation)
+        viewModelScope.launch {
+            val token = currentToken() ?: return@launch
+            val latest = runCatching { resolveRuntime(conversation, token) }
+                .onFailure { error ->
+                    setError(error.message ?: "Could not load conversation runtime details.")
+                }
+                .getOrDefault(conversation)
+            if (_state.value.selectedConversation?.id != conversation.id) return@launch
+            _state.update { current ->
+                current.copy(
+                    selectedConversation = latest,
+                    conversations = current.conversations.replace(latest),
+                )
+            }
+            refreshMessages(latest)
+            pollingJob = viewModelScope.launch {
+                while (true) {
+                    delay(4_000)
+                    refreshMessages(latest)
+                }
+            }
+        }
     }
 
     fun sendMessage(text: String) {
@@ -144,8 +165,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (conversation == null) {
                     api.createConversation(current.serverUrl, token, message)
                 } else {
-                    api.sendMessage(conversation, message)
-                    conversation
+                    val latest = resolveRuntime(conversation, token)
+                    api.sendMessage(latest, message)
+                    latest
                 }
             }.onSuccess { conversation ->
                 if (current.selectedConversation == null) {
@@ -160,6 +182,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     startMessagePolling(conversation)
                 } else {
+                    _state.update { currentState ->
+                        currentState.copy(
+                            selectedConversation = conversation,
+                            conversations = currentState.conversations.replace(conversation),
+                        )
+                    }
                     refreshMessages(conversation)
                     refreshConversations()
                 }
@@ -202,6 +230,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }.onSuccess { messages ->
             if (_state.value.selectedConversation?.id == conversation.id) {
                 _state.update { it.copy(messages = messages) }
+            }
+
+            private suspend fun resolveRuntime(conversation: Conversation, token: String): Conversation {
+                if (!conversation.conversationUrl.isNullOrBlank() &&
+                    !conversation.sessionApiKey.isNullOrBlank()
+                ) {
+                    return conversation
+                }
+                val latest = api.loadConversation(_state.value.serverUrl, token, conversation.id)
+                    ?: throw IllegalStateException("Could not retrieve this conversation from the server.")
+                return latest.copy(
+                    title = latest.title.ifBlank { conversation.title },
+                    conversationUrl = latest.conversationUrl ?: conversation.conversationUrl,
+                    sessionApiKey = latest.sessionApiKey ?: conversation.sessionApiKey,
+                )
+            }
+
+            private fun List<Conversation>.replace(conversation: Conversation): List<Conversation> {
+                val index = indexOfFirst { it.id == conversation.id }
+                if (index < 0) return this
+                return toMutableList().also { it[index] = conversation }
             }
         }.onFailure { error ->
             if (_state.value.selectedConversation?.id == conversation.id) {
