@@ -40,6 +40,7 @@ jobs:
           path: .
       - name: Run authenticated smoke test in Android emulator
         shell: bash
+        timeout-minutes: 15
         env:
           OPENHANDS_API_KEY: ${{ secrets.OPENHANDS_API_KEY }}
           OPENHANDS_SERVER_URL: https://app.all-hands.dev
@@ -54,13 +55,22 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           echo "no" | "$AVDMANAGER" create avd -n openhands-smoke -k "system-images;android-35;google_apis;x86_64" -d pixel_2 --force
           "$ANDROID_HOME/emulator/emulator" -avd openhands-smoke -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
-          adb wait-for-device
-          for attempt in $(seq 1 60); do
+          emulator_pid=$!
+          if ! timeout 180 adb wait-for-device; then
+            echo "Android emulator did not become available."
+            tail -n 40 "$RUNNER_TEMP/emulator.log"
+            exit 1
+          fi
+          for attempt in $(seq 1 36); do
             if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
               break
             fi
-            if [ "$attempt" -eq 60 ]; then
+            if [ "$((attempt % 6))" -eq 0 ]; then
+              echo "Waiting for Android emulator boot ($attempt/36)."
+            fi
+            if [ "$attempt" -eq 36 ] || ! kill -0 "$emulator_pid" 2>/dev/null; then
               echo "Android emulator did not finish booting."
+              tail -n 40 "$RUNNER_TEMP/emulator.log"
               exit 1
             fi
             sleep 5
