@@ -231,32 +231,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (_state.value.selectedConversation?.id == conversation.id) {
                 _state.update { it.copy(messages = messages) }
             }
-
-            private suspend fun resolveRuntime(conversation: Conversation, token: String): Conversation {
-                if (!conversation.conversationUrl.isNullOrBlank() &&
-                    !conversation.sessionApiKey.isNullOrBlank()
-                ) {
-                    return conversation
-                }
-                val latest = api.loadConversation(_state.value.serverUrl, token, conversation.id)
-                    ?: throw IllegalStateException("Could not retrieve this conversation from the server.")
-                return latest.copy(
-                    title = latest.title.ifBlank { conversation.title },
-                    conversationUrl = latest.conversationUrl ?: conversation.conversationUrl,
-                    sessionApiKey = latest.sessionApiKey ?: conversation.sessionApiKey,
-                )
-            }
-
-            private fun List<Conversation>.replace(conversation: Conversation): List<Conversation> {
-                val index = indexOfFirst { it.id == conversation.id }
-                if (index < 0) return this
-                return toMutableList().also { it[index] = conversation }
-            }
         }.onFailure { error ->
             if (_state.value.selectedConversation?.id == conversation.id) {
                 setError(error.message ?: "Could not refresh chat history.")
             }
         }
+    }
+
+    private suspend fun resolveRuntime(conversation: Conversation, token: String): Conversation {
+        if (!conversation.conversationUrl.isNullOrBlank() &&
+            !conversation.sessionApiKey.isNullOrBlank()
+        ) {
+            return conversation
+        }
+        val latest = api.loadConversation(_state.value.serverUrl, token, conversation.id)
+            ?: throw IllegalStateException("Could not retrieve this conversation from the server.")
+        return latest.copy(
+            title = latest.title.ifBlank { conversation.title },
+            conversationUrl = latest.conversationUrl ?: conversation.conversationUrl,
+            sessionApiKey = latest.sessionApiKey ?: conversation.sessionApiKey,
+        )
+    }
+
+    private fun List<Conversation>.replace(conversation: Conversation): List<Conversation> {
+        val index = indexOfFirst { it.id == conversation.id }
+        if (index < 0) return this
+        return toMutableList().also { it[index] = conversation }
     }
 
     private fun startMessagePolling(conversation: Conversation) {
