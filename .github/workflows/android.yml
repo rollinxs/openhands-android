@@ -51,6 +51,7 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null
           set -o pipefail
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "system-images;android-35;google_apis;x86_64" "emulator"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
           echo "no" | "$AVDMANAGER" create avd -n openhands-smoke -k "system-images;android-35;google_apis;x86_64" -d pixel_2 --force
           "$ANDROID_HOME/emulator/emulator" -avd openhands-smoke -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
           adb wait-for-device
